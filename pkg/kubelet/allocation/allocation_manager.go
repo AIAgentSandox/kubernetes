@@ -19,6 +19,7 @@ package allocation
 import (
 	"cmp"
 	"context"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -61,6 +62,22 @@ const (
 	triggerReasonPeriodic = "periodic_retry"
 )
 
+// AdmitResult holds the outcome of a pod admission check.
+type AdmitResult struct {
+	// Admit is true when the pod was successfully admitted.
+	Admit bool
+	// Defer is true when admission failed but should be retried later rather
+	// than permanently rejected (e.g. a device plugin has not yet registered).
+	// Only meaningful when Admit is false.
+	Defer bool
+	// Reason is a brief single-word reason explaining why the pod was not
+	// admitted. Empty when Admit is true.
+	Reason string
+	// Message is a human-readable message explaining why the pod was not
+	// admitted. Empty when Admit is true.
+	Message string
+}
+
 // AllocationManager tracks pod resource allocations.
 type Manager interface {
 	// GetContainerResourceAllocation returns the AllocatedResources value for the container
@@ -85,13 +102,13 @@ type Manager interface {
 	// TODO: See if we can remove this and just add them in the allocation manager constructor.
 	AddPodAdmitHandlers(handlers lifecycle.PodAdmitHandlers)
 
-	// AddPod checks if a pod can be admitted. If so, it admits the pod and updates the allocation.
-	// The function returns a boolean value indicating whether the pod
-	// can be admitted, a brief single-word reason and a message explaining why
-	// the pod cannot be admitted.
-	// allocatedPods should represent the pods that have already been admitted, along with their
-	// admitted (allocated) resources.
-	AddPod(ctx context.Context, activePods []*v1.Pod, pod *v1.Pod) (ok bool, reason, message string)
+	// AddPod checks if a pod can be admitted. If so, it admits the pod and
+	// updates the allocation. The returned AdmitResult indicates whether the
+	// pod was admitted, whether admission should be deferred, and any
+	// rejection reason/message.
+	// activePods should represent the pods that have already been admitted,
+	// along with their admitted (allocated) resources.
+	AddPod(ctx context.Context, activePods []*v1.Pod, pod *v1.Pod) AdmitResult
 
 	// RemovePod removes any stored state for the given pod UID.
 	RemovePod(logger klog.Logger, uid types.UID)
@@ -117,6 +134,26 @@ type Manager interface {
 
 	// GetAllocatedPods returns all active pods with their allocated resources.
 	GetAllocatedPods() []*v1.Pod
+
+	// MarkPodAdmissionDeferred records that the given pod's admission has been
+	// deferred. The first-seen time is preserved across repeated calls so the
+	// deferral timeout is measured from when the pod first entered the deferred state.
+	MarkPodAdmissionDeferred(uid types.UID)
+
+	// ClearDeferredAdmission removes any deferred-admission state for the given pod.
+	ClearDeferredAdmission(uid types.UID)
+
+	// IsPodAdmissionDeferred reports whether the given pod's admission is
+	// currently deferred (kept Pending and awaiting retry).
+	IsPodAdmissionDeferred(uid types.UID) bool
+
+	// RemoveOrphanedDeferredAdmissions prunes deferred-admission entries for
+	// pods that are no longer present in the given set of remaining pods.
+	RemoveOrphanedDeferredAdmissions(remainingPods sets.Set[types.UID])
+
+	// SnapshotDeferredAdmissions returns a copy of the deferred-admission map.
+	// The caller may iterate over it without holding the lock.
+	SnapshotDeferredAdmissions() map[types.UID]time.Time
 }
 
 // PodProvider is the subset of Kubelet methods the allocation manager depends on.
@@ -139,6 +176,12 @@ type manager struct {
 
 	allocationMutex            sync.Mutex
 	podsWithPendingAllocations []types.UID
+
+	// deferredAdmissionLock guards podsWithDeferredAdmission.
+	deferredAdmissionLock sync.Mutex
+	// podsWithDeferredAdmission maps a pod UID to the time it first entered
+	// the deferred admission state.
+	podsWithDeferredAdmission map[types.UID]time.Time
 
 	recorder record.EventRecorderLogger
 }
@@ -561,7 +604,7 @@ func (m *manager) AddPodAdmitHandlers(handlers lifecycle.PodAdmitHandlers) {
 	}
 }
 
-func (m *manager) AddPod(ctx context.Context, activePods []*v1.Pod, pod *v1.Pod) (bool, string, string) {
+func (m *manager) AddPod(ctx context.Context, activePods []*v1.Pod, pod *v1.Pod) AdmitResult {
 	logger := klog.FromContext(ctx)
 	m.allocationMutex.Lock()
 	defer m.allocationMutex.Unlock()
@@ -577,6 +620,14 @@ func (m *manager) AddPod(ctx context.Context, activePods []*v1.Pod, pod *v1.Pod)
 		OtherPods: allocatedPods,
 		Operation: lifecycle.AddOperation,
 	})
+
+	if !result.Admit && result.Defer {
+		// Admission failed but is deferrable (e.g. a device plugin has not yet
+		// registered). Keep the pod Pending instead of rejecting it; the caller
+		// tracks the deferral and retries admission.
+		logger.V(4).Info("Pod admission deferred; caller will retry", "pod", klog.KObj(pod), "reason", result.Reason, "message", result.Message)
+		return AdmitResult{Admit: false, Defer: true, Reason: result.Reason, Message: result.Message}
+	}
 
 	if result.Admit {
 		// On a kubelet restart, the pod is admitted again as it was allocated, so keep the generation
@@ -594,6 +645,7 @@ func (m *manager) AddPod(ctx context.Context, activePods []*v1.Pod, pod *v1.Pod)
 			allocatedPod.Generation = generation
 			pod = &allocatedPod
 		}
+
 		// Checkpoint the resource values at which the Pod has been admitted or resized.
 		if err := m.SetAllocatedPod(logger, pod); err != nil {
 			// TODO(vinaykul,InPlacePodVerticalScaling): Can we recover from this in some way? Investigate
@@ -601,7 +653,7 @@ func (m *manager) AddPod(ctx context.Context, activePods []*v1.Pod, pod *v1.Pod)
 		}
 	}
 
-	return result.Admit, result.Reason, result.Message
+	return AdmitResult{Admit: result.Admit, Reason: result.Reason, Message: result.Message}
 }
 
 func (m *manager) RemovePod(logger klog.Logger, uid types.UID) {
@@ -613,6 +665,51 @@ func (m *manager) RemovePod(logger klog.Logger, uid types.UID) {
 
 func (m *manager) RemoveOrphanedPods(remainingPods sets.Set[types.UID]) {
 	m.allocated.RemoveOrphanedPods(remainingPods)
+}
+
+func (m *manager) MarkPodAdmissionDeferred(uid types.UID) {
+	m.deferredAdmissionLock.Lock()
+	defer m.deferredAdmissionLock.Unlock()
+	if m.podsWithDeferredAdmission == nil {
+		m.podsWithDeferredAdmission = make(map[types.UID]time.Time)
+	}
+	if _, alreadyTracked := m.podsWithDeferredAdmission[uid]; !alreadyTracked {
+		m.podsWithDeferredAdmission[uid] = time.Now()
+	}
+}
+
+func (m *manager) ClearDeferredAdmission(uid types.UID) {
+	m.deferredAdmissionLock.Lock()
+	defer m.deferredAdmissionLock.Unlock()
+	delete(m.podsWithDeferredAdmission, uid)
+}
+
+func (m *manager) IsPodAdmissionDeferred(uid types.UID) bool {
+	m.deferredAdmissionLock.Lock()
+	defer m.deferredAdmissionLock.Unlock()
+	_, deferred := m.podsWithDeferredAdmission[uid]
+	return deferred
+}
+
+func (m *manager) RemoveOrphanedDeferredAdmissions(remainingPods sets.Set[types.UID]) {
+	m.deferredAdmissionLock.Lock()
+	defer m.deferredAdmissionLock.Unlock()
+	for uid := range m.podsWithDeferredAdmission {
+		if !remainingPods.Has(uid) {
+			delete(m.podsWithDeferredAdmission, uid)
+		}
+	}
+}
+
+func (m *manager) SnapshotDeferredAdmissions() map[types.UID]time.Time {
+	m.deferredAdmissionLock.Lock()
+	defer m.deferredAdmissionLock.Unlock()
+	if len(m.podsWithDeferredAdmission) == 0 {
+		return nil
+	}
+	snapshot := make(map[types.UID]time.Time, len(m.podsWithDeferredAdmission))
+	maps.Copy(snapshot, m.podsWithDeferredAdmission)
+	return snapshot
 }
 
 // handlePendingAllocation tries to allocate the pending changes of the pod. It returns the admission
@@ -772,7 +869,7 @@ func (m *manager) canAdmitPod(ctx context.Context, attrs *lifecycle.PodAdmitAttr
 		}
 	}
 	if rejection != nil {
-		logger.Info("Pod admission denied", "podUID", attrs.Pod.UID, "pod", klog.KObj(attrs.Pod), "reason", rejection.Reason, "message", rejection.Message, "rejectionType", rejection.RejectionType, "operation", attrs.Operation)
+		logger.Info("Pod admission denied", "podUID", attrs.Pod.UID, "pod", klog.KObj(attrs.Pod), "reason", rejection.Reason, "message", rejection.Message, "rejectionType", rejection.RejectionType, "operation", attrs.Operation, "defer", rejection.Defer)
 		return *rejection
 	}
 

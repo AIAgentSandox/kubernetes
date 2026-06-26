@@ -587,8 +587,8 @@ func TestUpdatePodFromAllocationMigratedFromV1(t *testing.T) {
 	assert.Equal(t, "2", desired.Spec.Containers[0].Resources.Requests.Cpu().String(), "the pod must not be modified")
 
 	// Adding the pod stores it as a whole, with the resources it had been allocated.
-	admitted, reason, message := m.AddPod(ctx, nil, desired)
-	require.True(t, admitted, "%s: %s", reason, message)
+	result := m.AddPod(ctx, nil, desired)
+	require.True(t, result.Admit, "%s: %s", result.Reason, result.Message)
 	stored, found := m.allocated.GetPod("uid1")
 	require.True(t, found)
 	assert.False(t, state.IsMigratedFromV1(stored))
@@ -3716,8 +3716,8 @@ func TestAddPodDoesNotUseAdmitTransaction(t *testing.T) {
 	tx := &testPodAdmitTransactionalHandler{allocated: func() bool { return allocationManager.HasPodAllocatedResources(pod.UID) }}
 	allocationManager.AddPodAdmitHandlers(lifecycle.PodAdmitHandlers{tx})
 
-	ok, _, _ := allocationManager.AddPod(tCtx, nil, pod)
-	require.True(t, ok)
+	result := allocationManager.AddPod(tCtx, nil, pod)
+	require.True(t, result.Admit)
 	assert.Empty(t, tx.calls, "an added pod is cleaned up by garbage collection, not by the transaction")
 }
 
@@ -3981,10 +3981,10 @@ func TestAllocationManagerAddPodWithPLR(t *testing.T) {
 				allocationManager.AddPodAdmitHandlers(lifecycle.PodAdmitHandlers{handler})
 			}
 
-			ok, reason, message := allocationManager.AddPod(tCtx, tc.currentActivePods, tc.podToAdd)
-			require.Equal(t, tc.expectAdmit, ok)
-			require.Equal(t, tc.admissionFailureReason, reason)
-			require.Equal(t, tc.admissionFailureMessage, message)
+			result := allocationManager.AddPod(tCtx, tc.currentActivePods, tc.podToAdd)
+			require.Equal(t, tc.expectAdmit, result.Admit)
+			require.Equal(t, tc.admissionFailureReason, result.Reason)
+			require.Equal(t, tc.admissionFailureMessage, result.Message)
 
 			for podUID, resources := range tc.expectedAllocatedResourcesState {
 				pod := podForAllocation(podUID, resources)
@@ -4175,10 +4175,10 @@ func TestAllocationManagerAddPod(t *testing.T) {
 				allocationManager.AddPodAdmitHandlers(lifecycle.PodAdmitHandlers{handler})
 			}
 
-			ok, reason, message := allocationManager.AddPod(tCtx, tc.currentActivePods, tc.podToAdd)
-			require.Equal(t, tc.expectAdmit, ok)
-			require.Equal(t, tc.admissionFailureReason, reason)
-			require.Equal(t, tc.admissionFailureMessage, message)
+			result := allocationManager.AddPod(tCtx, tc.currentActivePods, tc.podToAdd)
+			require.Equal(t, tc.expectAdmit, result.Admit)
+			require.Equal(t, tc.admissionFailureReason, result.Reason)
+			require.Equal(t, tc.admissionFailureMessage, result.Message)
 
 			for podUID, resources := range tc.expectedAllocatedResourcesState {
 				pod := podForAllocation(podUID, resources)
@@ -4227,7 +4227,7 @@ func TestAllocatedGeneration(t *testing.T) {
 	}
 
 	require.Zero(t, allocatedGeneration(), "not allocated yet")
-	admitted, _, _ := allocationManager.AddPod(tCtx, nil, pod)
+	admitted := allocationManager.AddPod(tCtx, nil, pod).Admit
 	require.True(t, admitted)
 	assert.Equal(t, int64(1), allocatedGeneration(), "admitting the pod records its generation")
 
@@ -4241,7 +4241,7 @@ func TestAllocatedGeneration(t *testing.T) {
 	assert.Equal(t, int64(1), allocatedGeneration(), "a pending resize isn't allocated")
 
 	// After a kubelet restart, the pod is admitted again as allocated, keeping its generation.
-	admitted, _, _ = allocationManager.AddPod(tCtx, nil, tooLarge)
+	admitted = allocationManager.AddPod(tCtx, nil, tooLarge).Admit
 	require.True(t, admitted)
 	assert.Equal(t, int64(1), allocatedGeneration(), "re-admitting the pod keeps the allocated generation")
 	assert.Equal(t, int64(2), tooLarge.Generation, "the pod is not mutated")
@@ -4258,7 +4258,7 @@ func TestAllocatedGeneration(t *testing.T) {
 	// A pod allocated without a generation, e.g. by an older kubelet, with a change pending, keeps
 	// an unknown generation.
 	require.NoError(t, allocationManager.SetAllocatedPod(logger, &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: pod.UID, Name: pod.Name, Namespace: pod.Namespace}, Spec: pod.Spec}))
-	admitted, _, _ = allocationManager.AddPod(tCtx, nil, resized)
+	admitted = allocationManager.AddPod(tCtx, nil, resized).Admit
 	require.True(t, admitted)
 	assert.Zero(t, allocatedGeneration(), "the allocated generation of a pending change stays unknown")
 
@@ -4266,7 +4266,7 @@ func TestAllocatedGeneration(t *testing.T) {
 	// admitted at.
 	require.NoError(t, allocationManager.SetAllocatedPod(logger, &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: pod.UID, Name: pod.Name, Namespace: pod.Namespace}, Spec: resized.Spec}))
 	require.Zero(t, allocatedGeneration(), "unknown generation")
-	admitted, _, _ = allocationManager.AddPod(tCtx, nil, resized)
+	admitted = allocationManager.AddPod(tCtx, nil, resized).Admit
 	require.True(t, admitted)
 	assert.Equal(t, int64(3), allocatedGeneration())
 }
@@ -4849,8 +4849,8 @@ func TestAllocationManager_EmptyDirVolumeLimits_AddPod(t *testing.T) {
 			allocationManager := makeAllocationManager(t, &containertest.FakeRuntime{}, []*v1.Pod{test.pod}, nil)
 
 			// Admit the Pod
-			ok, reason, message := allocationManager.AddPod(tCtx, []*v1.Pod{test.pod}, test.pod)
-			require.True(t, ok, "admit should succeed: reason=%s, msg=%s", reason, message)
+			result := allocationManager.AddPod(tCtx, []*v1.Pod{test.pod}, test.pod)
+			require.True(t, result.Admit, "admit should succeed: reason=%s, msg=%s", result.Reason, result.Message)
 
 			// Verify state memory has the correct emptyDir allocation
 			memoryStore := allocationManager.(*manager).allocated
@@ -5918,8 +5918,8 @@ func TestNonAllocatedPodsExcludedFromCapacity_AddPod(t *testing.T) {
 
 	// If pendingPod was incorrectly included in capacity calculations,
 	// AddPod would fail (500m + 1000m + 10000m > 4000m allocatable).
-	ok, reason, message := allocationManager.AddPod(tCtx, []*v1.Pod{runningPod, pendingPod}, newPod)
-	assert.True(t, ok, "AddPod should succeed: reason=%s message=%s", reason, message)
+	result := allocationManager.AddPod(tCtx, []*v1.Pod{runningPod, pendingPod}, newPod)
+	assert.True(t, result.Admit, "AddPod should succeed: reason=%s message=%s", result.Reason, result.Message)
 
 	newAlloc, found := allocationManager.GetContainerResourceAllocation(newPod.UID, "c1")
 	require.True(t, found)
@@ -6334,7 +6334,7 @@ func TestAllocationManagerPopulatesPodUpdate(t *testing.T) {
 	allocationManager.AddPodAdmitHandlers(lifecycle.PodAdmitHandlers{recorder})
 
 	// 1. AddPod should pass Operation == AddOperation and Update == nil.
-	ok, _, _ := allocationManager.AddPod(tCtx, []*v1.Pod{}, pod)
+	ok := allocationManager.AddPod(tCtx, []*v1.Pod{}, pod).Admit
 	require.True(t, ok)
 	require.Len(t, recorder.recorded, 1)
 	assert.Equal(t, lifecycle.AddOperation, recorder.recorded[0].Operation)
