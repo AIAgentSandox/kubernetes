@@ -163,6 +163,12 @@ const (
 	// nodeStatusUpdateRetry specifies how many times kubelet retries when posting node status failed.
 	nodeStatusUpdateRetry = 5
 
+	// nodeStatusOnSignalMinInterval is the minimum time between two node status
+	// syncs triggered by the container manager's NodeStatusUpdates signal. Signals
+	// that arrive in between are coalesced into one sync, so a device plugin that
+	// keeps changing its devices cannot raise the node status update rate above it.
+	nodeStatusOnSignalMinInterval = 1 * time.Second
+
 	// nodeReadyGracePeriod is the period to allow for before fast status update is
 	// terminated and container runtime not being ready is logged without verbosity guard.
 	nodeReadyGracePeriod = 120 * time.Second
@@ -2122,6 +2128,12 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 		// propagating logging values for contextual logging.
 		go kl.fastStatusUpdateOnce(context.WithoutCancel(ctx))
 
+		// Report changes in device plugin resources (devices registered, or turned
+		// unhealthy) without waiting for the next periodic node status update.
+		if utilfeature.DefaultFeatureGate.Enabled(features.DevicePluginFastNodeStatusUpdate) {
+			go kl.syncNodeStatusOnSignal(ctx, kl.containerManager.NodeStatusUpdates(), nodeStatusOnSignalMinInterval)
+		}
+
 		// Keep renewing the node lease until the kubelet exits.
 		// This intentionally does not use the kubelet context so lease renewal can
 		// continue during graceful shutdown.
@@ -3800,6 +3812,28 @@ func (kl *Kubelet) fastStatusUpdateOnce(ctx context.Context) {
 			close(stopCh)
 		}
 	}, 100*time.Millisecond, stopCh)
+}
+
+// syncNodeStatusOnSignal syncs the node status each time updates receives a
+// signal, until ctx is done. After each sync it waits minInterval before it
+// reads the next signal, which bounds the rate of these syncs; signals sent in
+// the meantime are coalesced by the sender. A nil updates channel never fires.
+func (kl *Kubelet) syncNodeStatusOnSignal(ctx context.Context, updates <-chan struct{}, minInterval time.Duration) {
+	logger := klog.FromContext(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-updates:
+		}
+		logger.V(4).Info("Syncing node status on resource capacity change")
+		kl.syncNodeStatus(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-kl.clock.After(minInterval):
+		}
+	}
 }
 
 // CheckpointContainer tries to checkpoint a container. The parameters are used to
