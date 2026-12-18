@@ -1411,9 +1411,14 @@ func TestSyncNodeStatusOnSignal(t *testing.T) {
 		require.NoError(t, err, "node allocatable of %s never became %d", testDevicePluginResource, want)
 	}
 
-	// A signal syncs the node status without waiting for the periodic update.
+	// A signal is held until a container runtime status check has succeeded.
 	containerManager.devices.Store(2)
 	updates <- struct{}{}
+	require.Never(t, func() bool { return patches() > 0 }, 300*time.Millisecond, 10*time.Millisecond, "no sync before the runtime status is known")
+	require.Len(t, updates, 1, "the held signal stays pending")
+
+	// Once it has, the signal syncs the node status without waiting for the periodic update.
+	kubelet.runtimeState.setRuntimeSync(time.Now())
 	waitForDevices(2)
 	require.Equal(t, 1, patches())
 

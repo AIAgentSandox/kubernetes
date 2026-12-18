@@ -2108,11 +2108,12 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 	go kl.volumeManager.Run(ctx, kl.sourcesReady)
 
 	if kl.kubeClient != nil {
-		// Start two go-routines to update the status.
+		// Start go-routines to update the status.
 		//
 		// The first will report to the apiserver every nodeStatusUpdateFrequency and is aimed to provide regular status intervals,
 		// while the second is used to provide a more timely status update during initialization and runs an one-shot update to the apiserver
-		// once the node becomes ready, then exits afterwards.
+		// once the node becomes ready, then exits afterwards. A third one, behind the DevicePluginFastNodeStatusUpdate feature gate,
+		// reports device plugin resource changes as they happen.
 		//
 		// Introduce some small jittering to ensure that over time the requests won't start
 		// accumulating at approximately the same time from the set of nodes due to priority and
@@ -3818,8 +3819,17 @@ func (kl *Kubelet) fastStatusUpdateOnce(ctx context.Context) {
 // signal, until ctx is done. After each sync it waits minInterval before it
 // reads the next signal, which bounds the rate of these syncs; signals sent in
 // the meantime are coalesced by the sender. A nil updates channel never fires.
+//
+// No signal is read before a container runtime status check has succeeded,
+// so that a sync never reports the node NotReady only because the runtime
+// state is not known yet. A signal sent before then stays pending.
 func (kl *Kubelet) syncNodeStatusOnSignal(ctx context.Context, updates <-chan struct{}, minInterval time.Duration) {
 	logger := klog.FromContext(ctx)
+	if err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(context.Context) (bool, error) {
+		return kl.runtimeState.runtimeSynced(), nil
+	}); err != nil {
+		return
+	}
 	for {
 		select {
 		case <-ctx.Done():
