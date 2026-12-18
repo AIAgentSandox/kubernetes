@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/test/e2e/framework"
+	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
 	"k8s.io/kubernetes/test/e2e_node/testdeviceplugin"
 )
 
@@ -162,6 +163,7 @@ var _ = SIGDescribe("Device Plugin Failures:", framework.WithNodeConformance(), 
 	// so these deadlines are only met when a device change triggers the node
 	// status sync.
 	ginkgo.It("will report device health changes in the node status without waiting for the periodic update", framework.WithFeatureGate(features.DevicePluginFastNodeStatusUpdate), func(ctx context.Context) {
+		e2eskipper.SkipUnlessFeatureGateEnabled(features.DevicePluginFastNodeStatusUpdate)
 		fastNodeStatusUpdateTimeout := 3 * time.Second
 
 		// randomizing so tests can run in parallel
